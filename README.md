@@ -237,7 +237,7 @@ wukong-robot 的后台接口是开放 Web API 的，可以使用 Restful 方式�
 
 ## Star 历史
 
-[![Star History Chart](https://api.star-history.com/svg?repos=wzpan/wukong-robot&type=Date)](https://star-history.com/#wzpan/wukong-robot&Date)
+[![Star History Chart](https://afterglow.watch/svg?repos=wzpan/wukong-robot&type=Date)](https://afterglow.watch)
 
 ## 免责声明
 
