@@ -9,13 +9,12 @@ import os
 import threading
 import traceback
 
-from concurrent.futures import ThreadPoolExecutor, as_completed
-
 from snowboy import snowboydecoder
 
 from robot.LifeCycleHandler import LifeCycleHandler
 from robot.Brain import Brain
 from robot.Scheduler import Scheduler
+from robot.TTSPipeline import SpeechSession, TextSegmenter
 from robot.sdk import History
 from robot import (
     AI,
@@ -51,60 +50,47 @@ class Conversation(object):
         self.hasPardon = False
         self.player = Player.SoxPlayer()
         self.lifeCycleHandler = LifeCycleHandler(self)
-        self.tts_count = 0
-        self.tts_index = 0
-        self.tts_lock = threading.Lock()
-        self.play_lock = threading.Lock()
+        # 同一时间只允许一个朗读会话提交音频，避免多段回复交错播放
+        self.tts_lock = threading.RLock()
+        # 正在进行的朗读会话，打断时统一取消
+        self._speech_sessions = set()
+        self._speech_sessions_lock = threading.Lock()
 
-    def _lastCompleted(self, index, onCompleted):
-        # logger.debug(f"{index}, {self.tts_index}, {self.tts_count}")
-        if index >= self.tts_count - 1:
-            # logger.debug(f"执行onCompleted")
-            onCompleted and onCompleted()
+    def _new_speech_session(self, cache, onCompleted):
+        session = SpeechSession(
+            self.tts,
+            self.player,
+            cache=cache,
+            onCompleted=onCompleted,
+            workers=config.get("tts_parallel", 5),
+        )
+        with self._speech_sessions_lock:
+            self._speech_sessions.add(session)
+        return session
 
-    def _ttsAction(self, msg, cache, index, onCompleted=None):
-        if msg:
-            voice = ""
-            if utils.getCache(msg):
-                logger.info(f"第{index}段TTS命中缓存，播放缓存语音")
-                voice = utils.getCache(msg)
-                while index != self.tts_index:
-                    # 阻塞直到轮到这个音频播放
-                    continue
-                with self.play_lock:
-                    self.player.play(
-                        voice,
-                        not cache,
-                        onCompleted=lambda: self._lastCompleted(index, onCompleted),
-                    )
-                    self.tts_index += 1
-                return voice
-            else:
-                try:
-                    voice = self.tts.get_speech(msg)
-                    logger.info(f"第{index}段TTS合成成功。msg: {msg}")
-                    while index != self.tts_index:
-                        # 阻塞直到轮到这个音频播放
-                        continue
-                    with self.play_lock:
-                        logger.info(f"即将播放第{index}段TTS。msg: {msg}")
-                        self.player.play(
-                            voice,
-                            not cache,
-                            onCompleted=lambda: self._lastCompleted(index, onCompleted),
-                        )
-                        self.tts_index += 1
-                    return voice
-                except Exception as e:
-                    logger.error(f"语音合成失败：{e}", stack_info=True)
-                    self.tts_index += 1
-                    traceback.print_exc()
-                    return None
+    def _end_speech_session(self, session):
+        session.close()
+        with self._speech_sessions_lock:
+            self._speech_sessions.discard(session)
+
+    def _cancel_speech_sessions(self):
+        with self._speech_sessions_lock:
+            sessions = list(self._speech_sessions)
+        for session in sessions:
+            session.cancel()
+
+    def _new_segmenter(self):
+        return TextSegmenter(
+            first_min=config.get("tts_first_segment_min", 2),
+            min_len=config.get("tts_segment_min", 20),
+            max_len=config.get("tts_segment_max", 80),
+        )
 
     def getHistory(self):
         return self.history
 
     def interrupt(self):
+        self._cancel_speech_sessions()
         if self.player and self.player.is_playing():
             self.player.stop()
         if self.immersiveMode:
@@ -219,6 +205,7 @@ class Conversation(object):
 
     def doConverse(self, fp, callback=None, onSay=None, onStream=None):
         self.interrupt()
+        query = ""
         try:
             query = self.asr.transcribe(fp)
         except Exception as e:
@@ -226,7 +213,7 @@ class Conversation(object):
             traceback.print_exc()
         utils.check_and_delete(fp)
         try:
-            self.doResponse(query, callback, onSay, onStream)
+            self.doResponse(query, onSay=onSay, onStream=onStream)
         except Exception as e:
             logger.critical(f"回复失败：{e}", stack_info=True)
             traceback.print_exc()
@@ -275,57 +262,6 @@ class Conversation(object):
             self.say("没听清呢")
             self.hasPardon = False
 
-    def _tts_line(self, line, cache, index=0, onCompleted=None):
-        """
-        对单行字符串进行 TTS 并返回合成后的音频
-        :param line: 字符串
-        :param cache: 是否缓存 TTS 结果
-        :param index: 合成序号
-        :param onCompleted: 播放完成的操作
-        """
-        line = line.strip()
-        pattern = r"http[s]?://.+"
-        if re.match(pattern, line):
-            logger.info("内容包含URL，屏蔽后续内容")
-            return None
-        line.replace("- ", "")
-        if line:
-            result = self._ttsAction(line, cache, index, onCompleted)
-            return result
-        return None
-
-    def _tts(self, lines, cache, onCompleted=None):
-        """
-        对字符串进行 TTS 并返回合成后的音频
-        :param lines: 字符串列表
-        :param cache: 是否缓存 TTS 结果
-        """
-        audios = []
-        pattern = r"http[s]?://.+"
-        logger.info("_tts")
-        with self.tts_lock:
-            with ThreadPoolExecutor(max_workers=config.get("tts_parallel", 5)) as pool:
-                all_task = []
-                index = 0
-                for line in lines:
-                    if re.match(pattern, line):
-                        logger.info("内容包含URL，屏蔽后续内容")
-                        self.tts_count -= 1
-                        continue
-                    if line:
-                        task = pool.submit(
-                            self._ttsAction, line.strip(), cache, index, onCompleted
-                        )
-                        index += 1
-                        all_task.append(task)
-                    else:
-                        self.tts_count -= 1
-                for future in as_completed(all_task):
-                    audio = future.result()
-                    if audio:
-                        audios.append(audio)
-            return audios
-
     def _after_play(self, msg, audios, plugin=""):
         cached_audios = [
             f"http://{config.get('/server/host')}:{config.get('/server/port')}/audio/{os.path.basename(voice)}"
@@ -340,42 +276,49 @@ class Conversation(object):
     def stream_say(self, stream, cache=False, onCompleted=None):
         """
         从流中逐字逐句生成语音
-        :param stream: 文字流，可迭代对象
+
+        读流的线程只负责切句和提交，TTS 在线程池里并发合成、按顺序播放，
+        因此 LLM 的输出不会被语音合成阻塞。
+
+        :param stream: 返回文字流（可迭代对象）的函数
         :param cache: 是否缓存 TTS 结果
         :param onCompleted: 声音播报完成后的回调
         """
-        lines = []
-        line = ""
         resp_uuid = str(uuid.uuid1())
-        audios = []
+        chunks = []
         if onCompleted is None:
-            onCompleted = lambda: self._onCompleted(msg)
-        self.tts_index = 0
-        self.tts_count = 0
-        index = 0
+            onCompleted = lambda: self._onCompleted("".join(chunks))
         skip_tts = False
-        for data in stream():
-            if self.onStream:
-                self.onStream(data, resp_uuid)
-            line += data
-            if any(char in data for char in utils.getPunctuations()):
-                if "```" in line.strip():
-                    skip_tts = True
-                if not skip_tts:
-                    audio = self._tts_line(line.strip(), cache, index, onCompleted)
-                    if audio:
-                        self.tts_count += 1
-                        audios.append(audio)
-                        index += 1
-                else:
-                    logger.info(f"{line} 属于代码段，跳过朗读")
-                lines.append(line)
-                line = ""
-        if line.strip():
-            lines.append(line)
-        if skip_tts:
-            self._tts_line("内容包含代码，我就不念了", True, index, onCompleted)
-        msg = "".join(lines)
+        audios = []
+        with self.tts_lock:
+            session = self._new_speech_session(cache, onCompleted)
+            segmenter = self._new_segmenter()
+            try:
+                for data in stream():
+                    if session.cancelled:
+                        logger.info("朗读被打断，停止读取后续回复")
+                        break
+                    if self.onStream:
+                        self.onStream(data, resp_uuid)
+                    chunks.append(data)
+                    if skip_tts:
+                        continue
+                    segments, skip_tts = segmenter.feed_until(data, "```")
+                    for segment in segments:
+                        session.submit(segment)
+                    if skip_tts:
+                        logger.info("回复包含代码段，后续内容跳过朗读")
+                if not session.cancelled:
+                    if skip_tts:
+                        session.submit("内容包含代码，我就不念了")
+                    else:
+                        for segment in segmenter.flush():
+                            session.submit(segment)
+                session.close()
+                audios = session.wait()
+            finally:
+                self._end_speech_session(session)
+        msg = "".join(chunks)
         self.appendHistory(1, msg, UUID=resp_uuid, plugin="")
         self._after_play(msg, audios, "")
 
@@ -396,13 +339,19 @@ class Conversation(object):
             return
 
         logger.info(f"即将朗读语音：{msg}")
-        lines = re.split("。|！|？|\!|\?|\n", msg)
         if onCompleted is None:
             onCompleted = lambda: self._onCompleted(msg)
-        self.tts_index = 0
-        self.tts_count = len(lines)
-        logger.debug(f"tts_count: {self.tts_count}")
-        audios = self._tts(lines, cache, onCompleted)
+        audios = []
+        with self.tts_lock:
+            session = self._new_speech_session(cache, onCompleted)
+            segmenter = self._new_segmenter()
+            try:
+                for segment in segmenter.feed(msg) + segmenter.flush():
+                    session.submit(segment)
+                session.close()
+                audios = session.wait()
+            finally:
+                self._end_speech_session(session)
         self._after_play(msg, audios, plugin)
 
     def activeListen(self, silent=False):

@@ -75,7 +75,8 @@ class SoxPlayer(AbstractPlayer):
         super(SoxPlayer, self).__init__(**kwargs)
         self.playing = False
         self.proc = None
-        self.delete = False
+        self.src = None
+        self.src_delete = False  # 当前播放的音频播完后是否删除
         self.onCompleteds = []
         # 创建一个锁用于保证同一时间只有一个音频在播放
         self.play_lock = threading.Lock()
@@ -95,19 +96,20 @@ class SoxPlayer(AbstractPlayer):
 
     def playLoop(self):
         while True:
-            (src, onCompleted) = self.play_queue.get()
+            (src, onCompleted, delete) = self.play_queue.get()
             if src:
                 with self.play_lock:
                     logger.info(f"开始播放音频：{src}")
                     self.src = src
-                    res = self.doPlay(src)
+                    self.src_delete = delete
+                    res = self.doPlay(src, delete)
                     self.play_queue.task_done()
                     # 将 onCompleted() 方法的调用放到事件循环的线程中执行
                     self.loop.call_soon_threadsafe(
                         self.executeOnCompleted, res, onCompleted
                     )
 
-    def doPlay(self, src):
+    def doPlay(self, src, delete=False):
         system = platform.system()
         if system == "Darwin":
             cmd = ["afplay", str(src)]
@@ -120,15 +122,14 @@ class SoxPlayer(AbstractPlayer):
         self.playing = True
         self.proc.wait()
         self.playing = False
-        if self.delete:
+        if delete:
             utils.check_and_delete(src)
         logger.info(f"播放完成：{src}")
         return self.proc and self.proc.returncode == 0
 
     def play(self, src, delete=False, onCompleted=None):
         if src and (os.path.exists(src) or src.startswith("http")):
-            self.delete = delete
-            self.play_queue.put((src, onCompleted))
+            self.play_queue.put((src, onCompleted, delete))
         else:
             logger.critical(f"path not exists: {src}", stack_info=True)
 
@@ -142,14 +143,14 @@ class SoxPlayer(AbstractPlayer):
         self.run()
 
     def stop(self):
+        self.onCompleteds = []
+        self._clear_queue()
         if self.proc:
-            self.onCompleteds = []
             self.proc.terminate()
             self.proc.kill()
             self.proc = None
             self.playing = False
-            self._clear_queue()
-            if self.delete:
+            if self.src_delete:
                 utils.check_and_delete(self.src)
 
     def is_playing(self):
@@ -159,8 +160,14 @@ class SoxPlayer(AbstractPlayer):
         self.play_queue.join()
 
     def _clear_queue(self):
-        with self.play_queue.mutex:
-            self.play_queue.queue.clear()
+        while True:
+            try:
+                (src, _, delete) = self.play_queue.get_nowait()
+            except queue.Empty:
+                break
+            # 丢弃的临时音频也要清理，并标记完成，避免 join() 永久阻塞
+            delete and utils.check_and_delete(src)
+            self.play_queue.task_done()
 
 
 class MusicPlayer(SoxPlayer):

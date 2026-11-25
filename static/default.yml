@@ -382,3 +382,7 @@ weather:
     key: '心知天气 API Key'
 
 tts_parallel: 5
+# 流式朗读的切句策略：第一段尽量短以便尽快出声，后续片段合并以减少请求、让语调更自然
+tts_first_segment_min: 2   # 第一段遇到逗号时的最小字数（越小首声越快）
+tts_segment_min: 20        # 后续片段遇到逗号时的最小字数（句号/问号/叹号总是断句）
+tts_segment_max: 80        # 没有标点时的强制切分字数
