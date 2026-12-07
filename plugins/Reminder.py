@@ -62,10 +62,10 @@ class Plugin(AbstractPlugin):
             parsed, "SET_REMIND", "user_remind_time"
         )
         contents = self.nlu.getSlotWords(parsed, "SET_REMIND", "user_wild_content")
-        if len(remind_times) < 0 or "|" not in remind_times[0]:
+        if len(remind_times) == 0 or "|" not in remind_times[0]:
             self.say("添加提醒失败。请说明需要我提醒的时间", cache=True)
             return
-        if len(contents) < 0:
+        if len(contents) == 0:
             self.say("添加提醒失败。请说明需要我提醒做什么", cache=True)
             return
         remind_time, original_time, content = (
