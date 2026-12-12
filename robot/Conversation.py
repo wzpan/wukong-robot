@@ -240,17 +240,7 @@ class Conversation(object):
             if UUID == "" or UUID == None or UUID == "null":
                 UUID = str(uuid.uuid1())
             # 将图片处理成HTML
-            pattern = r"https?://.+\.(?:png|jpg|jpeg|bmp|gif|JPG|PNG|JPEG|BMP|GIF)"
-            url_pattern = r"^https?://.+"
-            imgs = re.findall(pattern, text)
-            for img in imgs:
-                text = text.replace(
-                    img,
-                    f'<a data-fancybox="images" href="{img}"><img src={img} class="img fancybox"></img></a>',
-                )
-            urls = re.findall(url_pattern, text)
-            for url in urls:
-                text = text.replace(url, f'<a href={url} target="_blank">{url}</a>')
+            text = utils.formatHistoryText(text)
             self.lifeCycleHandler.onResponse(t, text)
             self.history.add_message(
                 {
