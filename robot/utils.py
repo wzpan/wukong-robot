@@ -334,3 +334,19 @@ def stripPunctuation(s):
     if any(s.endswith(p) for p in punctuations):
         s = s[:-1]
     return s
+
+
+def formatHistoryText(text):
+    """Render image and web URLs in chat history as HTML."""
+    pattern = r"https?://\S+?\.(?:png|jpg|jpeg|bmp|gif|JPG|PNG|JPEG|BMP|GIF)"
+    url_pattern = r"^https?://.+"
+    imgs = re.findall(pattern, text)
+    for img in imgs:
+        text = text.replace(
+            img,
+            f'<a data-fancybox="images" href="{img}"><img src={img} class="img fancybox"></img></a>',
+        )
+    urls = re.findall(url_pattern, text)
+    for url in urls:
+        text = text.replace(url, f'<a href={url} target="_blank">{url}</a>')
+    return text
